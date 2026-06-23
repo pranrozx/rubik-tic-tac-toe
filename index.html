@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Rubik's Tic Tac Toe</title>
+<style>
+  :root {
+    --x-color: #ff5a5a;
+    --o-color: #4aa3ff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: radial-gradient(circle at 50% 30%, #2a2f3a, #0d0f14 70%);
+    color: #e8eaf0;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  #hud {
+    position: fixed; top: 0; left: 0; right: 0;
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 18px;
+    z-index: 10;
+    pointer-events: none;
+  }
+  #hud > * { pointer-events: auto; }
+  #turn {
+    font-size: 18px; font-weight: 700;
+    padding: 6px 14px; border-radius: 8px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  #turn.x { color: var(--x-color); }
+  #turn.o { color: var(--o-color); }
+  #status {
+    font-size: 14px; opacity: 0.85; flex: 1;
+  }
+  button {
+    font: inherit; font-size: 14px;
+    color: #e8eaf0; cursor: pointer;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 8px; padding: 7px 14px;
+    transition: background .15s;
+  }
+  button:hover { background: rgba(255,255,255,0.18); }
+  #hint {
+    position: fixed; bottom: 14px; left: 0; right: 0;
+    text-align: center; font-size: 13px; opacity: 0.55;
+    pointer-events: none;
+  }
+  #banner {
+    position: fixed; inset: 0; z-index: 20;
+    display: none; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 22px;
+    background: rgba(8,10,14,0.78);
+    backdrop-filter: blur(3px);
+  }
+  #banner.show { display: flex; }
+  #banner h1 { font-size: 46px; margin: 0; }
+  #banner h1.x { color: var(--x-color); }
+  #banner h1.o { color: var(--o-color); }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+  <div id="hud">
+    <div id="turn" class="x">Player X</div>
+    <div id="status">Place your mark on any empty sticker.</div>
+    <button id="reset">Reset</button>
+  </div>
+  <div id="hint">Drag a sticker to turn that layer &nbsp;•&nbsp; Drag the background to rotate the whole cube</div>
+  <div id="banner">
+    <h1 id="banner-text"></h1>
+    <button id="play-again">Play Again</button>
+  </div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Scene setup ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(5.2, 5.2, 7.2);
+camera.lookAt(0, 0, 0);
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+const dir = new THREE.DirectionalLight(0xffffff, 0.9);
+dir.position.set(6, 10, 8);
+scene.add(dir);
+const dir2 = new THREE.DirectionalLight(0xffffff, 0.4);
+dir2.position.set(-8, -4, -6);
+scene.add(dir2);
+
+// cubeGroup holds all cubies; we rotate it to inspect the whole cube.
+const cubeGroup = new THREE.Group();
+scene.add(cubeGroup);
+
+// ---------- Build cube ----------
+const CUBIE = 1;          // cubie size
+const GAP = 0.06;         // gap between cubies
+const STEP = CUBIE + GAP;
+const bodyMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.55, metalness: 0.1 });
+
+// Face axis definitions: normal vector + the value of the coord that selects this face's stickers
+const FACES = [
+  { name: '+X', n: new THREE.Vector3( 1, 0, 0) },
+  { name: '-X', n: new THREE.Vector3(-1, 0, 0) },
+  { name: '+Y', n: new THREE.Vector3( 0, 1, 0) },
+  { name: '-Y', n: new THREE.Vector3( 0,-1, 0) },
+  { name: '+Z', n: new THREE.Vector3( 0, 0, 1) },
+  { name: '-Z', n: new THREE.Vector3( 0, 0,-1) },
+];
+
+let cubies = [];   // {mesh}
+let stickers = []; // {mesh, cubie, localNormal, mark, canvas, ctx, tex}
+
+function makeStickerTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.anisotropy = 4;
+  return { canvas, ctx, tex };
+}
+
+function drawSticker(s, highlight) {
+  const ctx = s.ctx, S = 256;
+  ctx.clearRect(0, 0, S, S);
+  // white sticker face
+  ctx.fillStyle = highlight ? '#fff4cf' : '#f5f5f5';
+  const r = 28;
+  roundRect(ctx, 8, 8, S - 16, S - 16, r);
+  ctx.fill();
+  // border
+  ctx.lineWidth = 10; ctx.strokeStyle = '#111';
+  roundRect(ctx, 8, 8, S - 16, S - 16, r);
+  ctx.stroke();
+  // mark
+  if (s.mark === 'X') {
+    ctx.strokeStyle = '#ff3030'; ctx.lineWidth = 26; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(70, 70); ctx.lineTo(186, 186);
+    ctx.moveTo(186, 70); ctx.lineTo(70, 186); ctx.stroke();
+  } else if (s.mark === 'O') {
+    ctx.strokeStyle = '#2a7bff'; ctx.lineWidth = 26;
+    ctx.beginPath(); ctx.arc(128, 128, 64, 0, Math.PI * 2); ctx.stroke();
+  }
+  s.tex.needsUpdate = true;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function buildCube() {
+  // clear
+  while (cubeGroup.children.length) cubeGroup.remove(cubeGroup.children[0]);
+  cubies = []; stickers = [];
+  cubeGroup.rotation.set(0, 0, 0);
+  // nice default orientation
+  cubeGroup.rotation.x = -0.18;
+  cubeGroup.rotation.y = 0.5;
+
+  const stickerGeo = new THREE.PlaneGeometry(CUBIE * 0.92, CUBIE * 0.92);
+
+  for (let x = -1; x <= 1; x++) {
+    for (let y = -1; y <= 1; y++) {
+      for (let z = -1; z <= 1; z++) {
+        const cubie = new THREE.Mesh(new THREE.BoxGeometry(CUBIE, CUBIE, CUBIE), bodyMat);
+        cubie.position.set(x * STEP, y * STEP, z * STEP);
+        cubeGroup.add(cubie);
+        cubies.push(cubie);
+
+        // add a sticker on each outward face
+        const coords = { x, y, z };
+        for (const f of FACES) {
+          // is this face outward? (the cubie is on that face's outer slice)
+          if (f.n.x !== 0 && coords.x !== f.n.x) continue;
+          if (f.n.y !== 0 && coords.y !== f.n.y) continue;
+          if (f.n.z !== 0 && coords.z !== f.n.z) continue;
+
+          const { canvas, ctx, tex } = makeStickerTexture();
+          const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.5 });
+          const mesh = new THREE.Mesh(stickerGeo, mat);
+          // position slightly off the cubie surface along the local normal
+          mesh.position.copy(f.n).multiplyScalar(CUBIE / 2 + 0.012);
+          // orient the plane to face along the normal
+          mesh.lookAt(mesh.position.clone().add(f.n));
+          cubie.add(mesh);
+
+          const s = { mesh, cubie, localNormal: f.n.clone(), mark: null, canvas, ctx, tex };
+          stickers.push(s);
+          drawSticker(s, false);
+        }
+      }
+    }
+  }
+}
+
+// ---------- Game state ----------
+const PHASE = { PLACE: 'PLACE', MOVE: 'MOVE', ANIMATING: 'ANIMATING', OVER: 'OVER' };
+let phase = PHASE.PLACE;
+let currentPlayer = 'X';
+
+const turnEl = document.getElementById('turn');
+const statusEl = document.getElementById('status');
+const banner = document.getElementById('banner');
+const bannerText = document.getElementById('banner-text');
+
+function updateHud() {
+  turnEl.textContent = 'Player ' + currentPlayer;
+  turnEl.className = currentPlayer.toLowerCase();
+  if (phase === PHASE.PLACE) statusEl.textContent = 'Place your mark on any empty sticker.';
+  else if (phase === PHASE.MOVE) statusEl.textContent = 'Now make a move: drag a layer to turn it.';
+  else if (phase === PHASE.ANIMATING) statusEl.textContent = 'Turning…';
+}
+
+function newGame() {
+  buildCube();
+  phase = PHASE.PLACE;
+  currentPlayer = 'X';
+  banner.classList.remove('show');
+  updateHud();
+}
+
+// ---------- Pointer interaction ----------
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+const DRAG_THRESHOLD = 8; // px
+
+let pointer = {
+  down: false,
+  startX: 0, startY: 0,
+  moved: false,
+  hitSticker: null,       // sticker under pointer at down
+  hitPoint: null,         // world point
+  hitFaceNormal: null,    // world normal of hit sticker face
+  mode: null,             // 'orbit' | 'turn-pending' | 'turning' | 'place-pending'
+};
+
+function setNdc(e) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+}
+
+function pickSticker(e) {
+  setNdc(e);
+  raycaster.setFromCamera(ndc, camera);
+  const meshes = stickers.map(s => s.mesh);
+  const hits = raycaster.intersectObjects(meshes, false);
+  if (hits.length) {
+    const s = stickers.find(st => st.mesh === hits[0].object);
+    return { sticker: s, hit: hits[0] };
+  }
+  return null;
+}
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (phase === PHASE.ANIMATING || phase === PHASE.OVER) return;
+  pointer.down = true;
+  pointer.moved = false;
+  pointer.startX = e.clientX;
+  pointer.startY = e.clientY;
+  const pick = pickSticker(e);
+  if (pick) {
+    pointer.hitSticker = pick.sticker;
+    pointer.hitPoint = pick.hit.point.clone();
+    // world normal of the sticker face
+    const wn = pick.sticker.localNormal.clone()
+      .applyQuaternion(pick.sticker.cubie.getWorldQuaternion(new THREE.Quaternion()));
+    pointer.hitFaceNormal = wn.normalize();
+    pointer.mode = 'sticker-pending'; // could become turn or place
+  } else {
+    pointer.hitSticker = null;
+    pointer.mode = 'orbit';
+  }
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (!pointer.down) return;
+  const dx = e.clientX - pointer.startX;
+  const dy = e.clientY - pointer.startY;
+  const dist = Math.hypot(dx, dy);
+  if (!pointer.moved && dist > DRAG_THRESHOLD) pointer.moved = true;
+
+  if (pointer.mode === 'orbit') {
+    cubeGroup.rotation.y += (e.movementX || 0) * 0.008;
+    cubeGroup.rotation.x += (e.movementY || 0) * 0.008;
+    cubeGroup.rotation.x = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, cubeGroup.rotation.x));
+  } else if (pointer.mode === 'sticker-pending' && pointer.moved) {
+    // Decide: in MOVE phase a layer drag is the move. In PLACE phase, dragging on a
+    // sticker should still let the player rotate to inspect -> treat as orbit.
+    if (phase === PHASE.MOVE) {
+      startLayerTurn(dx, dy);
+    } else {
+      pointer.mode = 'orbit';
+    }
+  }
+});
+
+window.addEventListener('pointerup', (e) => {
+  if (!pointer.down) return;
+  pointer.down = false;
+  // click (no drag) on a sticker during PLACE = place mark
+  if (pointer.mode === 'sticker-pending' && !pointer.moved && pointer.hitSticker) {
+    if (phase === PHASE.PLACE) placeMark(pointer.hitSticker);
+  }
+  if (pointer.mode !== 'turning') pointer.mode = null;
+});
+
+function placeMark(s) {
+  if (s.mark) { flashStatus('That sticker is taken — pick an empty one.'); return; }
+  s.mark = currentPlayer;
+  drawSticker(s, false);
+  phase = PHASE.MOVE;
+  updateHud();
+}
+
+let statusTimer = null;
+function flashStatus(msg) {
+  statusEl.textContent = msg;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(updateHud, 1400);
+}
+
+// ---------- Layer turning ----------
+// Choose which layer (axis + slice) to turn from the drag, then animate.
+function startLayerTurn(dx, dy) {
+  // Determine the rotation axis from the sticker's face normal and drag direction.
+  // The face normal tells us which plane we're on. Drag is interpreted in screen space;
+  // we map it to the two world tangent axes of the face and turn the perpendicular layer.
+  const n = pointer.hitFaceNormal;
+  // dominant world axis of the normal
+  const faceAxis = dominantAxis(n);
+
+  // Build screen-space directions of the two world axes that are tangent to the face.
+  const tangents = [];
+  for (const ax of ['x', 'y', 'z']) {
+    if (ax === faceAxis) continue;
+    const worldDir = new THREE.Vector3(ax === 'x' ? 1 : 0, ax === 'y' ? 1 : 0, ax === 'z' ? 1 : 0);
+    tangents.push({ axis: ax, screen: worldToScreenDir(worldDir) });
+  }
+
+  // The drag vector (screen). y is down in DOM, flip for intuition.
+  const drag = new THREE.Vector2(dx, dy);
+  // Pick the tangent axis most aligned (abs) with the drag -> we move ALONG that axis,
+  // which means we rotate around the OTHER tangent axis.
+  let best = null, bestAbs = -1;
+  for (const t of tangents) {
+    const a = Math.abs(drag.x * t.screen.x + drag.y * t.screen.y);
+    if (a > bestAbs) { bestAbs = a; best = t; }
+  }
+  const moveAxis = best.axis;
+  const rotAxis = tangents.find(t => t.axis !== moveAxis).axis;
+
+  // sign of motion along moveAxis (in world terms)
+  const along = drag.x * best.screen.x + drag.y * best.screen.y;
+
+  // The slice is selected by the hit cubie's coordinate on the rotAxis.
+  const cubie = pointer.hitSticker.cubie;
+  const worldPos = cubie.getWorldPosition(new THREE.Vector3());
+  // convert to cube-local grid index along rotAxis
+  const localPos = cubeGroup.worldToLocal(worldPos.clone());
+  const slice = Math.round(localPos[rotAxis] / STEP); // -1, 0, 1
+
+  // direction: right-hand rule. Determine sign so the visible drag matches.
+  // dragging "along +moveAxis" on this face should rotate the layer one way.
+  // We compute it via cross product: rotation direction = sign of (faceN x moveDir) . rotAxis
+  const faceVec = axisVec(faceAxis).multiplyScalar(Math.sign(n[faceAxis]) || 1);
+  const moveVec = axisVec(moveAxis).multiplyScalar(Math.sign(along) || 1);
+  const cross = new THREE.Vector3().crossVectors(faceVec, moveVec);
+  const rotSign = Math.sign(cross[rotAxis]) || 1;
+
+  pointer.mode = 'turning';
+  animateLayer(rotAxis, slice, rotSign);
+}
+
+function dominantAxis(v) {
+  const ax = Math.abs(v.x), ay = Math.abs(v.y), az = Math.abs(v.z);
+  if (ax >= ay && ax >= az) return 'x';
+  if (ay >= ax && ay >= az) return 'y';
+  return 'z';
+}
+function axisVec(ax) {
+  return new THREE.Vector3(ax === 'x' ? 1 : 0, ax === 'y' ? 1 : 0, ax === 'z' ? 1 : 0);
+}
+function worldToScreenDir(worldDir) {
+  // project origin and worldDir endpoint (in cubeGroup space) to screen, return delta
+  const o = cubeGroup.localToWorld(new THREE.Vector3(0, 0, 0)).project(camera);
+  const p = cubeGroup.localToWorld(worldDir.clone()).project(camera);
+  // screen-space: x right, y DOWN (so flip projected y)
+  return new THREE.Vector2((p.x - o.x), -(p.y - o.y)).normalize();
+}
+
+const pivot = new THREE.Object3D();
+
+function animateLayer(rotAxis, slice, sign) {
+  phase = PHASE.ANIMATING;
+  updateHud();
+
+  scene.add(pivot);
+  pivot.rotation.set(0, 0, 0);
+  pivot.position.set(0, 0, 0);
+  pivot.quaternion.copy(cubeGroup.quaternion); // align pivot with cube orientation
+  pivot.position.copy(cubeGroup.position);
+
+  // select cubies in this slice (cube-local coordinate)
+  const layer = cubies.filter(c => {
+    const lp = cubeGroup.worldToLocal(c.getWorldPosition(new THREE.Vector3()));
+    return Math.round(lp[rotAxis] / STEP) === slice;
+  });
+  // reparent into pivot preserving world transform
+  for (const c of layer) pivot.attach(c);
+
+  const axisVecLocal = axisVec(rotAxis); // in cubeGroup/pivot local space
+  const target = sign * Math.PI / 2;
+  const dur = 260;
+  const t0 = performance.now();
+
+  function step(now) {
+    const t = Math.min(1, (now - t0) / dur);
+    const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    const ang = target * eased;
+    pivot.setRotationFromAxisAngle(axisVecLocal, ang);
+    // keep pivot aligned with current cube orientation drift? cube isn't rotating now.
+    pivot.quaternion.premultiply(cubeGroup.quaternion);
+    if (t < 1) {
+      requestAnimationFrame(step);
+    } else {
+      // bake back into cubeGroup
+      for (const c of [...pivot.children]) {
+        if (c.isMesh) cubeGroup.attach(c);
+      }
+      scene.remove(pivot);
+      snapCubies();
+      finishMove();
+    }
+  }
+  requestAnimationFrame(step);
+}
+
+function snapCubies() {
+  for (const c of cubies) {
+    const lp = cubeGroup.worldToLocal(c.getWorldPosition(new THREE.Vector3()));
+    lp.set(Math.round(lp.x / STEP) * STEP, Math.round(lp.y / STEP) * STEP, Math.round(lp.z / STEP) * STEP);
+    const wp = cubeGroup.localToWorld(lp.clone());
+    c.position.copy(c.parent.worldToLocal(wp));
+    // snap rotation to nearest 90deg in local space
+    const e = new THREE.Euler().setFromQuaternion(c.quaternion);
+    const q = Math.PI / 2;
+    e.x = Math.round(e.x / q) * q;
+    e.y = Math.round(e.y / q) * q;
+    e.z = Math.round(e.z / q) * q;
+    c.quaternion.setFromEuler(e);
+  }
+}
+
+function finishMove() {
+  const winner = checkWin();
+  if (winner) {
+    phase = PHASE.OVER;
+    showBanner(winner);
+  } else {
+    currentPlayer = currentPlayer === 'X' ? 'O' : 'X';
+    phase = PHASE.PLACE;
+    updateHud();
+  }
+  pointer.mode = null;
+}
+
+// ---------- Win detection ----------
+function checkWin() {
+  // For each face direction, gather stickers whose WORLD normal points that way.
+  for (const f of FACES) {
+    const facing = [];
+    for (const s of stickers) {
+      const wn = s.localNormal.clone()
+        .applyQuaternion(s.cubie.getWorldQuaternion(new THREE.Quaternion()))
+        .normalize();
+      // also account for cubeGroup orientation: getWorldQuaternion includes it already
+      if (wn.dot(f.n.clone().applyQuaternion(cubeGroup.quaternion)) > 0.9) {
+        facing.push(s);
+      }
+    }
+    if (facing.length !== 9) continue;
+    // Build 3x3 grid using local positions (cube space), independent of inspect rotation.
+    const grid = sortIntoGrid(facing, f.n);
+    const w = lines(grid);
+    if (w) return w;
+  }
+  return null;
+}
+
+function sortIntoGrid(facing, normal) {
+  // pick two local axes that span the face
+  const axes = ['x', 'y', 'z'].filter(a => normal[a] === 0);
+  const u = axes[0], v = axes[1];
+  const cells = facing.map(s => {
+    const lp = cubeGroup.worldToLocal(s.cubie.getWorldPosition(new THREE.Vector3()));
+    return { uu: Math.round(lp[u] / STEP), vv: Math.round(lp[v] / STEP), mark: s.mark };
+  });
+  // map -1,0,1 -> 0,1,2
+  const grid = [[null,null,null],[null,null,null],[null,null,null]];
+  for (const c of cells) grid[c.vv + 1][c.uu + 1] = c.mark;
+  return grid;
+}
+
+function lines(g) {
+  const L = [];
+  for (let i = 0; i < 3; i++) { L.push([g[i][0], g[i][1], g[i][2]]); L.push([g[0][i], g[1][i], g[2][i]]); }
+  L.push([g[0][0], g[1][1], g[2][2]]);
+  L.push([g[0][2], g[1][1], g[2][0]]);
+  for (const line of L) {
+    if (line[0] && line[0] === line[1] && line[1] === line[2]) return line[0];
+  }
+  return null;
+}
+
+function showBanner(winner) {
+  bannerText.textContent = 'Player ' + winner + ' wins!';
+  bannerText.className = winner.toLowerCase();
+  banner.classList.add('show');
+}
+
+// ---------- UI wiring ----------
+document.getElementById('reset').addEventListener('click', newGame);
+document.getElementById('play-again').addEventListener('click', newGame);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- Render loop ----------
+function render() {
+  requestAnimationFrame(render);
+  renderer.render(scene, camera);
+}
+
+newGame();
+render();
+</script>
+</body>
+</html>
